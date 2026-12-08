@@ -137,7 +137,7 @@ pub fn settings_of(app: &App) -> Result<Value> {
     if s.get("defaults").map(|p| !p.is_object()).unwrap_or(true) { s["defaults"] = json!({ "claude": "", "codex": "" }); }
     if s.get("limits").map(|p| !p.is_array()).unwrap_or(true) { s["limits"] = json!([]); }
     if !s.get("mail_paused").map(|p| p.is_boolean()).unwrap_or(false) { s["mail_paused"] = json!(false); }
-    // simple chat: the default route and model, search (searxng | brave | tavily | none)
+    // simple chat: the default route and model, search (searxng | brave | tavily | aimlapi | none)
     if !s.get("chat").map(|c| c.is_object()).unwrap_or(false) { s["chat"] = json!({ "route": "", "model": "", "search": { "kind": "none", "url": "", "key": "" } }); }
     Ok(s)
 }

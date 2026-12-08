@@ -22,6 +22,7 @@
     const anth = na.provider === 'claude' || na.provider === 'anthropic';
     if (na.kind === 'proxy') return anth ? { ANTHROPIC_BASE_URL: na.key.trim(), ANTHROPIC_AUTH_TOKEN: na.token.trim() } : { OPENAI_BASE_URL: na.key.trim(), OPENAI_API_KEY: na.token.trim() };
     if (na.provider === 'openrouter') return { OPENAI_API_KEY: na.key.trim(), OPENAI_BASE_URL: 'https://openrouter.ai/api/v1' };
+    if (na.provider === 'aimlapi') return { OPENAI_API_KEY: na.key.trim(), OPENAI_BASE_URL: 'https://api.aimlapi.com/v1' };
     return anth ? { ANTHROPIC_API_KEY: na.key.trim() } : { OPENAI_API_KEY: na.key.trim() };
   }
   async function addAcc() { accMsg = ''; try { await api.accountCreate({ provider: na.provider, kind: na.kind, label: na.label, env: accEnv() }); na = { ...na, label: '', key: '', token: '' }; await loadAccs(); } catch (e) { accMsg = String(e); } }
@@ -234,7 +235,7 @@
     {/each}
     {#if !accs.length}<div class="muted">{t('settings.accountsNone')}</div>{/if}
     <div class="row" style="gap: 6px; flex-wrap: wrap; margin-top: 10px; align-items: center;">
-      <select bind:value={na.provider} aria-label={t('settings.accountProvider')}><option value="claude">Claude Code</option><option value="codex">Codex</option><option value="anthropic">Anthropic API</option><option value="openai">OpenAI API</option><option value="openrouter">OpenRouter</option></select>
+      <select bind:value={na.provider} aria-label={t('settings.accountProvider')}><option value="claude">Claude Code</option><option value="codex">Codex</option><option value="anthropic">Anthropic API</option><option value="openai">OpenAI API</option><option value="openrouter">OpenRouter</option><option value="aimlapi">AI/ML API</option></select>
       <select bind:value={na.kind} aria-label={t('settings.accountKind')}><option value="api_key">{t('settings.kindApiKey')}</option><option value="proxy">{t('settings.kindProxy')}</option></select>
       <input placeholder={t('settings.accountLabel')} bind:value={na.label} />
       <input placeholder={na.kind === 'proxy' ? 'https://…' : t('settings.accountKey')} bind:value={na.key} style="min-width: 16em" />

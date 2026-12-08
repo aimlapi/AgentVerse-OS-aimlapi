@@ -421,7 +421,7 @@ export interface ModelRow { id: string; agent: string; turns: number; input: num
 export interface Route { id: string; kind: string; name: string; sub?: string; provider?: string; health: string }
 export interface Limit { scope: string; per_day: number; action: string }
 export interface Models { period_days: number; total: UsageTotals; by_day: UsageBucket[]; by_project: UsageBucket[]; routes: Route[]; models: ModelRow[]; prices_sync?: PricesSync | null; defaults: { claude: string; codex: string }; limits: Limit[]; project_defaults: Record<string, string> }
-export interface ChatSearchCfg { kind: 'none' | 'searxng' | 'brave' | 'tavily'; url: string; key: string }
+export interface ChatSearchCfg { kind: 'none' | 'searxng' | 'brave' | 'tavily' | 'aimlapi'; url: string; key: string }
 export interface ChatSettings { route: string; model: string; search: ChatSearchCfg }
 export interface BrowserTab { id: string; url: string; title: string }
 export interface BrowserStatus { installed: boolean; bin?: string | null; running: boolean; own: boolean; port: number; mcp: boolean; pages: BrowserTab[] }

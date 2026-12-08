@@ -1,6 +1,6 @@
 //! Simple chat (docs/agents-ux.md §6.1–6.3): conversations directly over an OpenAI-compatible API through the core's routes
 //! (`/api/llm/routes/{id}/chat` — the project gate, OpenRouter and other keys; the keys stay in the core), without a
-//! container. A minimum of tools: images and text files as input, `web_search` (SearXNG / Brave / Tavily from the settings)
+//! container. A minimum of tools: images and text files as input, `web_search` (SearXNG / Brave / Tavily / AI/ML API from the settings)
 //! and `fetch_url` (a page as text). History — the `chats`/`chat_messages` tables in the service SQLite, attachments — as
 //! files in the data directory; incognito chats live only in memory (TTL 2 h, up to 200 messages) and are never written to
 //! disk, only a row with the money goes to the core's expense ledger. The answer is served as an SSE stream: delta · tool ·
@@ -231,7 +231,8 @@ pub struct SearchCfg { #[serde(default)] pub kind: String, #[serde(default)] pub
 
 fn chat_settings(app: &App) -> Value { crate::api::settings_value(app).get("chat").cloned().unwrap_or(json!({})) }
 fn search_cfg(app: &App) -> SearchCfg { serde_json::from_value(chat_settings(app).get("search").cloned().unwrap_or(json!({}))).unwrap_or_default() }
-pub fn search_ready(app: &App) -> bool { let c = search_cfg(app); matches!(c.kind.as_str(), "searxng" | "brave" | "tavily") && (!c.url.trim().is_empty() || !c.key.trim().is_empty()) }
+pub fn search_ready(app: &App) -> bool { search_cfg_ready(&search_cfg(app)) }
+fn search_cfg_ready(c: &SearchCfg) -> bool { matches!(c.kind.as_str(), "searxng" | "brave" | "tavily" | "aimlapi") && (!c.url.trim().is_empty() || !c.key.trim().is_empty()) }
 
 async fn route_models(app: &App, route: &str) -> Result<Value> {
     if let Some((ts, v)) = app.chat.models.lock().unwrap().get(route) { if now() - ts < MODELS_TTL { return Ok(v.clone()); } }
@@ -394,10 +395,31 @@ async fn web_search(app: &App, query: &str) -> Result<String> {
             let v: Value = app.http.post("https://api.tavily.com/search").json(&json!({ "api_key": cfg.key.trim(), "query": q, "max_results": 8 })).timeout(std::time::Duration::from_secs(25)).send().await.map_err(|e| anyhow!("Tavily: {e}"))?.error_for_status().map_err(|e| anyhow!("Tavily: {e}"))?.json().await?;
             v.get("results").and_then(|r| r.as_array()).cloned().unwrap_or_default().iter().take(8).map(|r| (s(r, "title"), s(r, "url"), s(r, "content"))).collect()
         }
-        _ => bail!("поиск не настроен: укажите SearXNG, Brave или Tavily в настройках чата"),
+        "aimlapi" => {
+            if cfg.key.trim().is_empty() { bail!("ключ AI/ML API не задан"); }
+            aimlapi_search(AIMLAPI_TOOLS, cfg.key.trim(), q).await?
+        }
+        _ => bail!("поиск не настроен: укажите SearXNG, Brave, Tavily или AI/ML API в настройках чата"),
     };
     if items.is_empty() { return Ok("Ничего не найдено.".into()); }
     Ok(items.iter().enumerate().map(|(i, (t, u, c))| format!("{}. {} — {}\n   {}", i + 1, t, u, short(&c.replace('\n', " "), 300))).collect::<Vec<_>>().join("\n"))
+}
+/// AI/ML API Toolbox (one AI/ML API key, `Authorization: Bearer`): the search runs as a tool on this host only; the
+/// address is fixed, so the key never goes anywhere else.
+const AIMLAPI_TOOLS: &str = "https://tools.aimlapi.com";
+/// Web search tool of the Toolbox: a fixed price per call, results with title, url and snippet.
+const AIMLAPI_SEARCH_TOOL: &str = "keenable/v1-search";
+
+/// Search through the AI/ML API Toolbox (`POST <base>/v1/tools/run`). Redirects are not followed: the key goes to
+/// `base` and nowhere else.
+async fn aimlapi_search(base: &str, key: &str, q: &str) -> Result<Vec<(String, String, String)>> {
+    let http = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).connect_timeout(std::time::Duration::from_secs(10)).timeout(std::time::Duration::from_secs(40)).build()?;
+    let resp = http.post(format!("{base}/v1/tools/run")).bearer_auth(key).json(&json!({ "tool": AIMLAPI_SEARCH_TOOL, "input": { "query": q, "max_results": 8 } })).send().await.map_err(|e| anyhow!("AI/ML API: {e}"))?;
+    if resp.status().is_redirection() { bail!("AI/ML API: неожиданное перенаправление (HTTP {})", resp.status()); }
+    let v: Value = resp.error_for_status().map_err(|e| anyhow!("AI/ML API: {e}"))?.json().await?;
+    if v.get("is_error").and_then(|e| e.as_bool()).unwrap_or(false) { bail!("AI/ML API: {}", v.get("output").map(|o| short(&o.to_string(), 300)).unwrap_or_default()); }
+    Ok(v.pointer("/output/results").and_then(|r| r.as_array()).cloned().unwrap_or_default().iter().take(8)
+        .map(|r| { let c = s(r, "snippet"); (s(r, "title"), s(r, "url"), if c.is_empty() { s(r, "description") } else { c }) }).collect())
 }
 fn s(v: &Value, k: &str) -> String { v.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string() }
 
@@ -981,6 +1003,68 @@ mod tests {
         let r = fetch_page((start, vec![addr])).await;
         assert!(r.as_ref().is_err_and(|e| e.to_string().contains("внутри сети")), "{r:?}");
         assert_eq!(hits.load(Ordering::Relaxed), 0, "the address the redirect points to was never requested");
+    }
+    /// AI/ML API search: the key goes only to the exact Toolbox host, as a Bearer token; the setting counts as ready
+    /// with a key.
+    #[test]
+    fn aimlapi_search_target_and_readiness() {
+        let u = reqwest::Url::parse(AIMLAPI_TOOLS).unwrap();
+        assert_eq!((u.scheme(), u.host_str(), u.port()), ("https", Some("tools.aimlapi.com"), None));
+        assert!(search_cfg_ready(&SearchCfg { kind: "aimlapi".into(), url: String::new(), key: "k".into() }));
+        assert!(!search_cfg_ready(&SearchCfg { kind: "aimlapi".into(), url: String::new(), key: " ".into() }));
+    }
+    /// The Toolbox answer becomes search results; the request carries the key as Bearer and names the search tool.
+    #[tokio::test]
+    async fn aimlapi_search_parses_the_tool_run() {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<(String, Value)>::new()));
+        let s2 = seen.clone();
+        let router = axum::Router::new().route("/v1/tools/run", axum::routing::post(move |h: axum::http::HeaderMap, Json(b): Json<Value>| {
+            let s = s2.clone();
+            async move {
+                s.lock().unwrap().push((h.get("authorization").and_then(|v| v.to_str().ok()).unwrap_or("").to_string(), b));
+                Json(json!({ "status": "completed", "is_error": false, "output": { "results": [
+                    { "title": "reqwest - Rust", "url": "https://docs.rs/reqwest", "snippet": "HTTP client", "description": "" },
+                    { "title": "Docs.rs", "url": "https://docs.rs/", "snippet": "", "description": "crate docs" } ] } }))
+            }
+        }));
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(l, router).await.unwrap(); });
+        let r = aimlapi_search(&format!("http://{addr}"), "test-key", "rust reqwest").await.unwrap();
+        assert_eq!(r, vec![("reqwest - Rust".into(), "https://docs.rs/reqwest".into(), "HTTP client".into()), ("Docs.rs".into(), "https://docs.rs/".into(), "crate docs".into())]);
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].0, "Bearer test-key");
+        assert_eq!(seen[0].1["tool"], json!(AIMLAPI_SEARCH_TOOL));
+        assert_eq!(seen[0].1["input"]["query"], json!("rust reqwest"));
+    }
+    /// The search against the real Toolbox (run by hand with a key in `AIMLAPI_API_KEY`:
+    /// `cargo test aimlapi_search_on_the_internet -- --ignored`).
+    #[tokio::test]
+    #[ignore = "needs the internet and an AI/ML API key"]
+    async fn aimlapi_search_on_the_internet() {
+        let key = std::env::var("AIMLAPI_API_KEY").expect("AIMLAPI_API_KEY");
+        let r = aimlapi_search(AIMLAPI_TOOLS, &key, "reqwest rust http client").await.unwrap();
+        assert!(!r.is_empty() && r.iter().all(|(_, u, _)| u.starts_with("http")), "{r:?}");
+        println!("{} results, first: {}", r.len(), r[0].1);
+    }
+    /// A redirect from the Toolbox address is not followed: the other host never gets the request, so never the key.
+    #[tokio::test]
+    async fn aimlapi_key_does_not_follow_a_redirect() {
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let h2 = hits.clone();
+        let other = axum::Router::new().fallback(move || { let h = h2.clone(); async move { h.fetch_add(1, Ordering::Relaxed); Json(json!({ "output": { "results": [] } })) } });
+        let lo = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let other_addr = lo.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(lo, other).await.unwrap(); });
+        let to = format!("http://localhost:{}/v1/tools/run", other_addr.port());
+        let first = axum::Router::new().route("/v1/tools/run", axum::routing::post(move || { let to = to.clone(); async move { (StatusCode::TEMPORARY_REDIRECT, [("location", to)]) } }));
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(l, first).await.unwrap(); });
+        let r = aimlapi_search(&format!("http://{addr}"), "test-key", "q").await;
+        assert!(r.is_err(), "{r:?}");
+        assert_eq!(hits.load(Ordering::Relaxed), 0, "the redirect target was never requested");
     }
     #[test]
     fn body_limit_covers_the_attachments() {
